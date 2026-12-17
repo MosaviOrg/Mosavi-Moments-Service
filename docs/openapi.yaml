@@ -1,0 +1,1994 @@
+openapi: 3.0.4
+info:
+  title: Mosavi Moments
+  description: |-
+    Mosavi Moments API documentation.
+    - **Base URL**:
+      > https://api.example.com/v1/moments
+  version: 1.0.0
+servers:
+  - url: https://api.example.com
+    description: Server
+  - url: http://localhost:{port}
+    description: Local development environment
+    variables:
+      port:
+        default: '9001'
+        description: Local service port
+tags:
+  # --- Privacy ---
+  - name: privacy-settings
+    description: Global Moments visibility settings (friend visibility range / 10 posts for strangers / Moments profile background image)
+  - name: privacy-sync
+    description: Report / sync of lists and friend relations
+
+  # --- Preview ---
+  - name: preview
+    description: Moments preview (latest images, etc.)
+
+  # --- Square ---
+  - name: square
+    description: Square feed / profile page post feed of a given user
+
+  # --- Posts ---
+  - name: posts
+    description: Publish a post / get post details / post management
+  - name: post-interactions
+    description: Post interactions (like / comment / reply to a comment) / interaction management (delete an interaction)
+
+paths:
+  /v1/moments/privacy/settings:
+    get:
+      summary: Get the Moments settings of a given user
+      description: |
+        Returns the global visibility settings. Settings => Privacy => Friend permissions => Moments; gets the Moments visibility / profile settings of the current user
+        - Range in which friends may view Moments: the global default friend visibility range policy (all / last N days).
+        - Whether strangers may view ten Moments posts: whether non-friends can see my latest 10 posts.
+        - Moments profile background image: the profile background image set by the user.
+      tags:
+        - privacy-settings
+      parameters:
+        - $ref: '#/components/parameters/pubkeyHeader'
+        - in: query
+          name: targetPubkey
+          required: true
+          description: Public key of the target user
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Retrieved successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivacySettingSuccess'
+
+    post:
+      summary: Update the Moments settings of a user in batch
+      description: |
+        Updates the Moments settings in batch with a **key-value list**: only the keys contained in the input are updated (partial update / upsert); keys that do not appear stay unchanged.
+        - Idempotent: submitting the same key and value repeatedly gives the same result
+        - Type validation: if the value does not match the expected type of the key, it is not updated.
+        - Currently supported keys:
+          * `momentsBackgroundUrl` (string, uri)
+          * `defaultFriendsViewScopeDays` (integer; 0/3/30/180)
+          * `strangersCanViewLastTen` (boolean)
+      tags:
+        - privacy-settings
+      parameters:
+        - $ref: '#/components/parameters/pubkeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePrivacySettingsRequest'
+            examples:
+              Change the background image and stranger visibility:
+                value:
+                  momentsBackgroundUrl: "https://cdn.example.com/moments/bg_001.jpg"
+                  strangersCanViewLastTen: true
+              Update only the friend visibility range:
+                value:
+                  defaultFriendsViewScopeDays: 30
+      responses:
+        '200':
+          description: Updated successfully (returns the latest snapshot)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivacySettingSuccess'
+
+  /v1/moments/privacy/relations:
+    post:
+      summary: Report friend relations and blocklist (add / update / delete)
+      description: |
+        - Report the entries that **need to be added or updated**: method => upsert
+        - Report the entries that **need to be deleted**: method => delete
+        - At most `[Relations] MaxItemsPerRequest` items (default 20000), `friendRelations` and `blockRelations`
+          together; a larger report is refused as a whole with code 8755 and nothing is stored.
+        - At most `[Relations] MaxPerUser` relations are stored per user (default 20000; one per pubkey ever reported,
+          removed relations included). An upsert report that would store more is refused as a whole with code 8755
+          and nothing is stored; updates of stored relations are always accepted.
+      tags: [ privacy-sync ]
+      parameters:
+        - $ref: '#/components/parameters/pubkeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReportRelationsRequest'
+      responses:
+        '200':
+          description: Reported successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportFriendRelationsSuccess'
+
+  /v1/moments/preview:
+    get:
+      summary: Moments preview images (up to 4)
+      description: |
+        Gets the **latest images, at most 4**, aggregated in descending time order from the **Moments posts with images** recently published by the target user (de-duplicated at the image level, regardless of which post they belong to).
+        - If `targetPubkey` is the caller's own pubkey, the preview images of the **current logged-in user** are returned (a user may call it for themself).
+        - The returned order is **newest first**.
+        - Privacy / permission policies are applied first (do not let them view, default friend visibility range, 10 posts visible to strangers, etc.). If there is no access permission or no image, an empty array is returned.
+      tags: [ preview ]
+      parameters:
+        - $ref: '#/components/parameters/pubkeyHeader'
+        - in: query
+          required: true
+          name: targetPubkey
+          description: Public key of the target user
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Retrieved successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MomentsPreviewImagesSuccess'
+
+  /v1/moments/square/feed:
+    get:
+      summary: Moments square - pulls the post feed and records the position on entry
+      description: |
+        Used to pull the latest posts when entering the "Moments square": when this endpoint is called, the server records this entry point:
+        - Records the last post `lastPostId` (the newest one in this result)
+        - Records the entry timestamp `enterAtMs` (milliseconds)
+        - For a single post, **likeList** returns at most the latest 100 entries; **replyList** returns at most the latest 100 entries.
+        
+        Other notes:
+        - **Parameters**: direction and cursor must both be passed or both be omitted
+        - **Offline cache**: clients are advised to cache the first page of the `limit=10` result locally for display when offline (a client-side strategy only, not server state).
+        - **Pagination**: paginate with the combination of the cursor `cursor` and the direction `direction`.
+            * Latest page: pass empty strings for `cursor` and `direction`.
+            * Next page: pass the oldest post of the response as `cursor` with `next`, or the newest one with `forward`.
+        - **Cursor validity**: `cursor` is the unique identifier of the last or newest post of the previous page of data; the client should pass it back unchanged.
+        - **The returned post list is always in descending time order (new -> old)**
+        - Direction parameter description
+            > Based on all posts being sorted in descending time order (new -> old)
+            * `"forward"`: **page up**. The `limit` posts **newer** than `cursor` that are nearest to it (used to load the content above).
+            * `"next"`: **page down**. The `limit` posts **older** than `cursor` that are nearest to it (used to load the content below).
+            * Posts with the same timestamp are ordered by id, so paging in either direction neither repeats nor skips a post.
+      tags: [ square ]
+      parameters:
+        - $ref: '#/components/parameters/pubkeyHeader'
+        - in: query
+          name: limit
+          description: Maximum number of items returned (10 recommended, for the client offline cache)
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 50
+            default: 10
+        - in: query
+          name: cursor
+          description: Pagination cursor; pass a postId or an empty string
+          schema: { type: string }
+        - in: query
+          name: direction
+          description: Pagination direction `next`|`forward`
+          schema:
+            type: string
+            enum:
+              - next
+              - forward
+      responses:
+        '200':
+          description: Retrieved successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SquareFeedSuccess'
+
+  /v1/moments/square/user:
+    get:
+      summary: Moments profile page - get the Moments profile page posts of a given user
+      description: |
+        Gets the list of posts published in the Moments square by the given user (via `pubkey`).
+        - Pagination is supported: use the `cursor`; omit it or pass an empty string for the first page, and use `nextCursor` from the response for the next page.
+        - The returned content includes text, images, like information and a reply preview.
+        - A user can get their own post list, and can also get the public posts of other users (subject to privacy settings).
+        - For a single post, **likeList** returns at most the latest 100 entries; **replyList** returns at most the latest 100 entries.
+        
+        Other notes:
+        - **Parameters**: direction and cursor must both be passed or both be omitted
+        - **Pagination**: paginate with the combination of the cursor `cursor` and the direction `direction`.
+            * Latest page: pass empty strings for `cursor` and `direction`.
+            * Next page: pass the oldest post of the response as `cursor` with `next`, or the newest one with `forward`.
+        - **Cursor validity**: `cursor` is the unique identifier of the last or newest post of the previous page of data; the client should pass it back unchanged.
+        - **The returned post list is always in descending time order (new -> old)**
+        - Direction parameter description
+            > Based on all posts being sorted in descending time order (new -> old)
+            * `"forward"`: **page up**. The `limit` posts **newer** than `cursor` that are nearest to it (used to load the content above).
+            * `"next"`: **page down**. The `limit` posts **older** than `cursor` that are nearest to it (used to load the content below).
+            * Posts with the same timestamp are ordered by id, so paging in either direction neither repeats nor skips a post.
+      tags: [ square ]
+      parameters:
+        - $ref: '#/components/parameters/pubkeyHeader'
+        - in: query
+          name: targetPubkey
+          required: true
+          description: User public key
+          schema:
+            type: string
+        - in: query
+          name: limit
+          description: Maximum number of items returned
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 50
+            default: 10
+        - in: query
+          name: cursor
+          description: Pagination cursor; pass a postId or an empty string
+          schema: { type: string }
+        - in: query
+          name: direction
+          description: Pagination direction `next`|`forward`
+          schema:
+            type: string
+            enum:
+              - next
+              - forward
+      responses:
+        '200':
+          description: Retrieved successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SquareUserSuccess'
+
+  /v1/moments/posts:
+    post:
+      summary: Post - publish
+      description: |
+        Publishes Moments content, including text and images.
+        
+        **Request structure**:
+        - `event`: the required Nostr event structure
+        - `remindPubkeys`: optional, list of public keys of the users to remind
+        - `visibility`: optional. Per-post visibility is not supported: only a missing value, `null`, `[]`, `{}` or
+          `{"scope":"public"}` without pubkey lists is accepted; any other value is refused with code 8780 and nothing
+          is stored. Every post is stored as public; use the account-level privacy settings to limit who sees posts.
+      tags:
+        - posts
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PostEventSubmit'
+            examples:
+              Full post request:
+                value:
+                  event:
+                    kind: 3001
+                    id: "6273241511025d2b75d946575b3a17bb43769f245c498f474cf57a01ef85e36c"
+                    pubkey: "7598bf11f337ea46982419468508e4d7387f300016bdcc68f037ff9f1eccbe3f"
+                    created_at: 1752818381
+                    content: '{"content":"The weather is great today 🌞","mediaList":[{"type":1,"content":"https://example.com/image.jpg"}],"articleInfo": {"title": "Article title","imageUrl": "","name": "Official Account name","articleId": "articleId0001","accountId": "acountId0001"}}'
+                    sig: "8e46e1e1a2339053bec355a077f18138f1cab8aaa46a625deb7eb8309adb4069f17c5adb56c02ce90c71f54ba090c8a2301bc142cbd63aeb80bc39007b911a23"
+                    tags:
+                      - [ "e", "root-event-id", "root" ]
+                      - [ "p", "author-pubkey" ]
+                  remindPubkeys:
+                    - "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+                  visibility:
+                    scope: "public"
+                    includePubkeys: [ ]
+                    excludePubkeys: [ ]
+      responses:
+        '200':
+          description: Published successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 0
+                  msg:
+                    type: string
+                    example: "success"
+                  data:
+                    $ref: '#/components/schemas/PostCreateData'
+        '400':
+          description: Invalid request parameters
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 400
+                  msg:
+                    type: string
+                    example: "Invalid request format"
+                  data:
+                    type: object
+                    nullable: true
+        '409':
+          description: The event already exists (duplicate submission)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 409
+                  msg:
+                    type: string
+                    example: "Event already exists"
+                  data:
+                    type: object
+                    nullable: true
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 500
+                  msg:
+                    type: string
+                    example: "Internal server error"
+                  data:
+                    type: object
+                    nullable: true
+
+  /v1/moments/posts/{postId}:
+    delete:
+      summary: Post - delete a post
+      description: |
+        Deletes the given post.
+        
+        **Request structure**:
+        - `postId`: post ID (corresponds to event_id)
+        
+        **Validation rules**:
+        - The event ID and the public key must be 64-character hex strings, and must exist in the database
+      tags:
+        - posts
+      parameters:
+        - name: postId
+          in: path
+          required: true
+          description: ID of the post to delete (64-character hex string)
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{64}$'
+          example: "6273241511025d2b75d946575b3a17bb43769f245c498f474cf57a01ef85e36c"
+        - $ref: '#/components/parameters/pubkeyHeader'
+      responses:
+        '200':
+          description: Deleted successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 0
+                  msg:
+                    type: string
+                    example: "success"
+                  data:
+                    $ref: '#/components/schemas/EmptyData'
+              examples:
+                Deleted successfully:
+                  value:
+                    code: 0
+                    msg: "success"
+                    data: null
+        '400':
+          description: Invalid request parameters
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 400
+                  msg:
+                    type: string
+                    example: "Invalid postId format"
+                  data:
+                    type: null
+        '404':
+          description: The post does not exist
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 404
+                  msg:
+                    type: string
+                    example: "Post not found"
+                  data:
+                    type: object
+                    nullable: true
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 500
+                  msg:
+                    type: string
+                    example: "Internal Server Error"
+                  data:
+                    type: object
+                    nullable: true
+    get:
+      summary: Post details
+      description: |
+        Gets the complete information of the given post, including content, media, likes and comments.
+        
+        **Request structure**:
+        - `postId`: post ID (corresponds to event_id)
+
+        **Response data description**:
+        - `postId`: unique identifier of the post (corresponds to the event ID)
+        - `authorPubkey`: public key of the post author
+        - `content`: parsed text content
+        - `remindPubkeys`: list of reminded users
+        - `mediaList`: list of media files
+        - `likeList`: like list (in ascending time order, at most 100 shown by default)
+        - `replyList`: comment list (in ascending time order, at most 100 shown by default)
+        - `publishedAt`: publish time recorded by the server (13-digit millisecond timestamp)
+      tags:
+        - posts
+      parameters:
+        - name: postId
+          in: path
+          required: true
+          description: Post ID (64-character hex string)
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{64}$'
+          example: "6273241511025d2b75d946575b3a17bb43769f245c498f474cf57a01ef85e36c"
+      responses:
+        '200':
+          description: Retrieved successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostDetailResponse'
+        '400':
+          description: Invalid request parameters
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 400
+                  msg:
+                    type: string
+                    example: "Bad Request"
+        '404':
+          description: The post does not exist
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 404
+                  msg:
+                    type: string
+                    example: "Post not found"
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 500
+                  msg:
+                    type: string
+                    example: "Internal Server Error"
+
+  /v1/moments/posts/interactions/{postId}:
+    post:
+      summary: Post - post interaction
+      description: |
+        Likes and comments on a post.
+
+        **Request structure**:
+        - `postId`: post ID (event ID of the root post)
+        - `event`: the required Nostr event structure
+
+        **Request body structure**:
+        - Contains the complete Nostr event information; the system extracts the target information from the event tags automatically.
+      tags:
+        - post-interactions
+      parameters:
+        - name: postId
+          in: path
+          required: true
+          description: Post ID (event ID of the root post)
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{64}$'
+          example: "742d06fdd4028f8294d4e0b22a1f7588bf67d8541888f5e5be27157f2e029b2f"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InteractionEventSubmit'
+            examples:
+              Comment example:
+                value:
+                  event:
+                    content: '{"content":"aaaaaa","mediaList":[{"content":{"url":"content://media/external/images/media/1000002848","width":3072,"height":4096,"duration":0,"cover":"content://media/external/images/media/1000002848"},"type":1}]}'
+                    created_at: 1755740883
+                    id: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+                    kind: 3002
+                    pubkey: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+                    sig: "dba0fff1d9c1ff01dd8299ac9f866077ecd902b4e3281efb9bba4161c1c745b0a18c91745b9b86cf96473f6247e31ab5dc2869b63c237c4e1dac3523e987f2ea"
+                    tags:
+                      - ["e", "742d06fdd4028f8294d4e0b22a1f7588bf67d8541888f5e5be27157f2e029b2f", "root"]
+              Like example:
+                value:
+                  event:
+                    content: ""
+                    created_at: 1755740883
+                    id: "17ebfc751a5fcacbc3d99f32950b606c4644a607f843493d1cdcda036664a6a2"
+                    kind: 3003
+                    pubkey: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+                    sig: "dba0fff1d9c1ff01dd8299ac9f866077ecd902b4e3281efb9bba4161c1c745b0a18c91745b9b86cf96473f6247e31ab5dc2869b63c237c4e1dac3523e987f2ea"
+                    tags:
+                      - ["e", "742d06fdd4028f8294d4e0b22a1f7588bf67d8541888f5e5be27157f2e029b2f", "root"]
+      responses:
+        '200':
+          description: Interaction created successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 0
+                  msg:
+                    type: string
+                    example: "success"
+                  data:
+                    $ref: '#/components/schemas/InteractionCreateData'
+              examples:
+                Liked successfully:
+                  value:
+                    code: 0
+                    msg: "success"
+                    data:
+                      postId: "742d06fdd4028f8294d4e0b22a1f7588bf67d8541888f5e5be27157f2e029b2f"
+                      likeId: "17ebfc751a5fcacbc3d99f32950b606c4644a607f843493d1cdcda036664a6a2"
+                      authorPubkey: "3e101e73fb3fb85cb13c3afe80827438d938d79b358b317d8bc138835deb6f63"
+                      content: ""
+                      mediaList: []
+                      publishedAt: 1755740883000
+                Commented successfully:
+                  value:
+                    code: 0
+                    msg: "success"
+                    data:
+                      postId: "742d06fdd4028f8294d4e0b22a1f7588bf67d8541888f5e5be27157f2e029b2f"
+                      replyId: "ba5ae78e41ff8ec072f9e904eb49a947b598dd58b2f3de03e9522bae69521d51"
+                      authorPubkey: "3e101e73fb3fb85cb13c3afe80827438d938d79b358b317d8bc138835deb6f63"
+                      content: "Great share! 👍"
+                      mediaList:
+                        - type: 2
+                          content:
+                            url: "content://media/external/images/media/1000002848"
+                            width: 3072
+                            height: 4096
+                            duration: 0
+                            cover: "content://media/external/images/media/1000002848"
+                      publishedAt: 1755740883000
+                Duplicate request:
+                  value:
+                    code: 0
+                    msg: "success"
+                    data: {}
+        '400':
+          description: Invalid request parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                Invalid postId format:
+                  value:
+                    code: 8723
+                    msg: "invalid post id format, expected 64 hex characters"
+                Invalid request format:
+                  value:
+                    code: 8720
+                    msg: "Invalid interaction request format"
+        '401':
+          description: Authentication failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                code: 8726
+                msg: "pubkey mismatch in interaction event"
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                code: 500
+                msg: "Internal Server Error"
+    get:
+      summary: Post details - get the comment and like information of a post (more)
+      description: |
+        Loads the comment and like information of a post (more): when this endpoint is called, the server records this entry point:
+        - Gets the type `type` (comment, like); optional, defaults to "comment" when this key is not passed
+
+        Other notes:
+        - **Parameters**: direction and cursor must both be passed or both be omitted
+        - **Pagination**: paginate with the combination of the cursor `cursor` and the direction `direction`.
+            * First page: pass empty strings for `cursor` and `direction`.
+            * Next page: pass `nextCursor` of the response as `cursor` and keep `direction` (`nextCursor` is the newest item of the page for `next` and the oldest for `forward`; it is empty when `hasMore` is false).
+        - **Cursor validity**: `cursor` is the unique identifier of the last or newest post of the previous page of data; the client should pass it back unchanged.
+        - **The returned post list is always in ascending time order (old -> new)**
+        - Direction parameter description
+            > Based on all comments being sorted in ascending time order (old -> new)
+            * `"forward"`: **page up**. The `limit` items **older** than `cursor` that are nearest to it (used to load the content above).
+            * `"next"`: **page down**. The `limit` items **newer** than `cursor` that are nearest to it (used to load the content below).
+            * Items with the same timestamp are ordered by id, so paging in either direction neither repeats nor skips an item; `hasMore` is true exactly when another item the visitor may see follows.
+      tags:
+        - post-interactions
+      parameters:
+        - name: postId
+          in: path
+          required: true
+          description: Post ID
+          schema:
+            type: string
+        - name: cursor
+          in: query
+          required: false
+          description: Pagination cursor (interactionId); pass an empty string for the first page, and the given interactionId when paging forward
+          schema:
+            type: string
+        - name: direction
+          in: query
+          required: false
+          description: Pagination direction `next`|`forward`
+          schema:
+            type: string
+            enum: [ next, forward ]
+            default: next
+        - name: limit
+          in: query
+          required: false
+          description: Items per page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            example: 10
+        - name: type
+          in: query
+          required: false
+          description: Type `like`|`comment`
+          schema:
+            type: string
+            enum: [ like, comment ]
+            default: comment
+      responses:
+        '200':
+          description: Retrieved successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    format: int32
+                    example: 0
+                    description: Business status code, 0 means success
+                  msg:
+                    type: string
+                    example: ok
+                    description: Business message
+                  data:
+                    type: object
+                    properties:
+                      postId:
+                        type: string
+                        description: Post ID
+                        example: "742d06fdd4028f8294d4e0b22a1f7588bf67d8541888f5e5be27157f2e029b2f"
+                      replyList:
+                        type: array
+                        description: Reply list (returned when type=comment)
+                        items:
+                          $ref: '#/components/schemas/ReplyPost'
+                      hasMore:
+                        type: boolean
+                        description: Whether there is more data
+                        example: true
+                      nextCursor:
+                        type: string
+                        description: Cursor of the next page
+                        example: "a6d026ca19f8af1fd56905546fca08d7c842bbaf7fa82ae24b3ef2426961c340"
+                    required: [ postId, hasMore, nextCursor ]
+                required: [ code, msg, data ]
+
+  /v1/moments/posts/interactions/{postId}/{replyId}:
+    post:
+      summary: Post - reply to a comment (extended endpoint)
+      description: |
+        The extended version of the `/v1/moments/posts/interactions/{postId}` endpoint, dedicated to replying to comments.
+        
+        **Request structure**:
+        - `postId`: post ID (event ID of the root post)
+        - `replyId`: ID of the comment being replied to (event ID of the comment)
+        - `event`: the required Nostr event structure
+
+        **Request body structure**:
+        - Contains the complete event information, the target post ID of the reply and the ID of the comment being replied to.
+        - In theory only comment events with kind=3002 are accepted, but this is not enforced
+      tags:
+        - post-interactions
+      parameters:
+        - name: postId
+          in: path
+          required: true
+          description: Post ID (event ID of the root post)
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{64}$'
+          example: "742d06fdd4028f8294d4e0b22a1f7588bf67d8541888f5e5be27157f2e029b2f"
+        - name: replyId
+          in: path
+          required: true
+          description: ID of the comment being replied to (event ID of the comment)
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{64}$'
+          example: "246f2020d409ea2a6d96bed0107ca7fc302cc98005cda1f6c09d1bbc54e397a2"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InteractionEventSubmit'
+            examples:
+              Reply example:
+                value:
+                  event:
+                    content: '{"content":"I think so too","mediaList":[]}'
+                    created_at: 1755740883
+                    id: "ba5ae78e41ff8ec072f9e904eb49a947b598dd58b2f3de03e9522bae69521d51"
+                    kind: 3002
+                    pubkey: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+                    sig: "dba0fff1d9c1ff01dd8299ac9f866077ecd902b4e3281efb9bba4161c1c745b0a18c91745b9b86cf96473f6247e31ab5dc2869b63c237c4e1dac3523e987f2ea"
+                    tags:
+                      - ["e", "742d06fdd4028f8294d4e0b22a1f7588bf67d8541888f5e5be27157f2e029b2f", "root"]
+                      - ["e", "246f2020d409ea2a6d96bed0107ca7fc302cc98005cda1f6c09d1bbc54e397a2", "reply"]
+                      - ["p", "parent-author-pubkey", "reply"]
+      responses:
+        '200':
+          description: Replied successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 0
+                  msg:
+                    type: string
+                    example: "success"
+                  data:
+                    $ref: '#/components/schemas/InteractionCreateData'
+              examples:
+                Replied successfully:
+                  value:
+                    code: 0
+                    msg: "success"
+                    data:
+                      postId: "742d06fdd4028f8294d4e0b22a1f7588bf67d8541888f5e5be27157f2e029b2f"
+                      replyId: "ba5ae78e41ff8ec072f9e904eb49a947b598dd58b2f3de03e9522bae69521d51"
+                      replyToPubkey: "parent-author-pubkey"
+                      authorPubkey: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+                      content: "I think so too"
+                      mediaList: []
+                      publishedAt: 1755740883000
+        '400':
+          description: Invalid request parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalid_event_kind:
+                  summary: Invalid event kind
+                  value:
+                    code: 8711
+                    msg: "Invalid event kind for interaction"
+                invalid_request_format:
+                  summary: Invalid request format
+                  value:
+                    code: 8720
+                    msg: "Invalid interaction request format"
+        '404':
+          description: The target post or comment does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                post_not_found:
+                  summary: The post does not exist
+                  value:
+                    code: 8710
+                    msg: "Post not found"
+                parent_interaction_not_found:
+                  summary: The comment being replied to does not exist
+                  value:
+                    code: 8713
+                    msg: "Parent interaction not found"
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                code: 500
+                msg: "Internal Server Error"
+
+  /v1/moments/posts/interactions/{interactionId}:
+    delete:
+      summary: Delete an interaction (remove a like / delete a comment / delete a reply)
+      description: |
+        Deletes the given interaction, including:
+        - Removing a like
+        - Deleting a comment
+        - Deleting a reply
+        
+        Only the author of an interaction can delete their own interaction.
+      tags:
+        - post-interactions
+      parameters:
+        - name: interactionId
+          in: path
+          required: true
+          description: Interaction ID (event ID of the like or comment)
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{64}$'
+          example: "47c2b0a3cf9f66e885c3725d3e0dc610ea47ea96efd3921af4a03871eb40ffc7"
+        - $ref: '#/components/parameters/pubkeyHeader'
+      responses:
+        '200':
+          description: Deleted successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 0
+                  msg:
+                    type: string
+                    example: "success"
+                  data:
+                    $ref: '#/components/schemas/EmptyData'
+              examples:
+                Deleted successfully:
+                  value:
+                    code: 0
+                    msg: "success"
+                    data: {}
+        '400':
+          description: Invalid request parameters
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 400
+                  msg:
+                    type: string
+                    example: "Invalid interactionId format"
+        '404':
+          description: The interaction does not exist
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 404
+                  msg:
+                    type: string
+                    example: "Interaction not found"
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 500
+                  msg:
+                    type: string
+                    example: "Internal Server Error"
+
+components:
+  parameters:
+    pubkeyHeader:
+      name: pubkey
+      in: header
+      required: true
+      description: Public key of the requester, used to identify the current user
+      schema:
+        type: string
+        pattern: '^[a-f0-9]{64}$'
+      example: "d2e4853c711df9a1af391010af93f63576892bb2e5d184dc55c55fce68427566"
+
+  schemas:
+    MomentsPrivacySettingsResponseSuccess:
+      type: object
+      properties:
+        code:
+          type: integer
+          format: int32
+          description: Business status code, 0 means success, others are business error codes
+          example: 0
+        msg:
+          type: string
+          description: Business message
+          example: ok
+        data:
+          $ref: '#/components/schemas/MomentUserGlobalSettings'
+      required:
+        - code
+        - msg
+        - data
+
+    MomentsPrivacySetting:
+      type: object
+      description: Moments visibility settings of the current user
+      properties:
+        defaultFriendsViewScope:
+          allOf:
+            - $ref: '#/components/schemas/FriendsViewScope'
+          description: Range in which friends may view Moments, the global default friend visibility range policy (all / last N days)
+        strangersCanViewLastTen:
+          type: boolean
+          description: Whether strangers may view the latest 10 Moments posts (global)
+        updatedAt:
+          type: integer
+          format: int64
+          example: 1755052649123
+          description: Last update time of this setting (server time, 13 digits, in milliseconds)
+      required:
+        - defaultFriendsViewScope
+        - strangersCanViewLastTen
+        - updatedAt
+
+    FriendsViewScope:
+      type: object
+      description: Global default "friend visibility range" setting
+      properties:
+        lastNDays:
+          type: integer
+          format: int64
+          description: |
+            - 0: friends can view everything
+            - 3: only the last 3 days
+            - 30: only the last month
+            - 180: only the last half year
+      required: [ lastNDays ]
+
+    UpdateFriendsViewScopeRequest:
+      type: object
+      properties:
+        lastNDays:
+          type: integer
+          format: int64
+          description: 0 means everything is visible; a positive integer means the last N days
+          minimum: 0
+          example: 30
+      required: [ lastNDays ]
+
+    UpdateStrangersCanViewLastTenRequest:
+      type: object
+      properties:
+        strangersCanViewLastTen:
+          type: boolean
+          description: Whether strangers may view the latest 10 Moments posts
+          example: true
+      required: [ strangersCanViewLastTen ]
+
+    MomentsPreviewImagesSuccess:
+      type: object
+      description: Successful response of the Moments preview images
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+          description: Business status code, 0 means success
+        msg:
+          type: string
+          example: ok
+          description: Business message
+        data:
+          $ref: '#/components/schemas/MomentsPreviewImages'
+      required: [ code, msg, data ]
+
+    MomentsPreviewImages:
+      type: object
+      description: Moments preview image data
+      properties:
+        mediaList:
+          type: array
+          items:
+            $ref: '#/components/schemas/MediaItem'
+
+    SquareFeedSuccess:
+      type: object
+      description: Moments square - successful response
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        msg:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/SquareFeedPage'
+      required: [ code, msg, data ]
+
+    SquareUserSuccess:
+      type: object
+      description: Get the Moments posts of a given user - successful response
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        msg:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/SquareUserPage'
+      required: [ code, msg, data ]
+
+    SquareFeedPage:
+      type: object
+      description: Paged result of the square feed
+      properties:
+        momentsUserSetting:
+          type: array
+          description: The user's own Moments profile page settings
+          allOf:
+            - $ref: '#/components/schemas/PrivacySetting'
+        postList:
+          type: array
+          description: Post list of this page (in descending creation time)
+          items:
+            $ref: '#/components/schemas/SquarePost'
+      required: [ postList, momentsUserSetting ]
+
+    SquareUserPage:
+      type: object
+      description: Paged result of the Moments feed of a given user
+      properties:
+        momentsUserSetting:
+          type: array
+          description: Moments profile page settings of the target user
+          allOf:
+            - $ref: '#/components/schemas/PrivacySetting'
+        postList:
+          type: array
+          description: Post list of this page (in descending creation time)
+          items:
+            $ref: '#/components/schemas/SquarePost'
+      required: [ postList, momentsUserSetting ]
+
+    SquarePost:
+      type: object
+      description: A single post in the square feed
+      properties:
+        postId:
+          type: string
+          description: Unique post ID
+        authorPubkey:
+          type: string
+          description: Public key of the post author
+        content:
+          type: string
+          description: Text content
+        articleInfo:
+          allOf:
+            - $ref: '#/components/schemas/ArticleInfo'
+          description: Article information
+        mediaList:
+          type: array
+          description: Post images (empty array if none)
+          items:
+            $ref: '#/components/schemas/MediaItem'
+        likeList:
+          type: array
+          description: List of users who liked (in ascending publishedAt order, at most 100 returned depending on the configuration)
+          items:
+            $ref: '#/components/schemas/LikesPost'
+        likesCount:
+          type: integer
+          format: int32
+          description: Total number of likes (the real total across all shard tables)
+        replyList:
+          allOf:
+            - $ref: '#/components/schemas/ReplyPosts'
+          description: List of reply posts (in ascending publishedAt order, at most 50 returned depending on the configuration)
+        repliesCount:
+          type: integer
+          format: int32
+          description: Total number of replies (the real total across all shard tables)
+        publishedAt:
+          type: integer
+          format: int64
+          example: 1755052649123
+          description: Post creation timestamp, 13 digits, in milliseconds
+      required: [ postId, authorPubkey, content, articleInfo, mediaList, likeList, likesCount, replyList, repliesCount, publishedAt ]
+
+    LikesPosts:
+      type: array
+      items:
+        $ref: '#/components/schemas/LikesPost'
+      example:
+        - likeId: "6273241511025d2b75d946575b3a17bb43769f245c498f474cf57a01ef85e36c"
+          authorPubkey: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+          publishedAt: 1755052649123
+        - likeId: "e3a15785fd7e6035e96b27e8573c50167a2c29881a08e55c4c84162b06b8cee0"
+          authorPubkey: "5dfcc16d6a7d7112eeef0a04175c16ad4f0c832ae23d994f3e54250671a4f1e8"
+          publishedAt: 1755052649124
+
+    LikesPost:
+      type: object
+      description: Like records of the post
+      properties:
+        likeId:
+          type: string
+          description: Like ID
+        authorPubkey:
+          type: string
+          description: Public key of the user who liked
+        publishedAt:
+          type: integer
+          format: int64
+          example: 1755052649123
+          description: Like time
+
+    RootPostInfo:
+      type: object
+      description: Root post information
+      properties:
+        postId:
+          type: string
+          description: Post ID
+          example: "81be15eb47ac9c5a61bf8e516cd7412fb6087e2caa5301452a39eccdf86bcf07"
+        authorPubkey:
+          type: string
+          description: Author public key
+          example: "df95d0bd3a37886f074ec371c1b9071290f8b3207d0934ff407385f0b408bc25"
+        content:
+          type: string
+          description: Post content
+          example: "Test comment section"
+        remindPubkeys:
+          type: array
+          description: List of public keys of the reminded users
+          items:
+            type: string
+          example: []
+        mediaList:
+          type: array
+          description: Media list
+          items:
+            $ref: '#/components/schemas/MediaItem'
+      required:
+        - postId
+        - authorPubkey
+        - content
+        - remindPubkeys
+        - mediaList
+
+    ReplyPosts:
+      type: array
+      items:
+        $ref: '#/components/schemas/ReplyPost'
+      example:
+        - replyId: "eventID..."
+          authorPubkey: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+          content: "Yes, let's go out for a walk"
+          replyToPubkey: ""
+          mediaList: [ ]
+          publishedAt: 1754980900000
+        - replyId: "eventID..."
+          authorPubkey: "5dfcc16d6a7d7112eeef0a04175c16ad4f0c832ae23d994f3e54250671a4f1e8"
+          content: "Let's go out and play together"
+          replyToPubkey: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+          mediaList: [ ]
+          publishedAt: 1754980900000
+
+    ReplyPost:
+      type: object
+      description: Replies of the post (a reply can itself be replied to, forming a hierarchy)
+      properties:
+        replyId:
+          type: string
+          description: Reply post ID
+          example: "eventID..."
+        authorPubkey:
+          type: string
+          description: Public key of the replying user
+          example: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+        replyToPubkey:
+          type: string
+          description: Author information of the post replied to
+          example: "5dfcc16d6a7d7112eeef0a04175c16ad4f0c832ae23d994f3e54250671a4f1e8"
+        content:
+          type: string
+          description: Reply text content
+          example: "Yes, let's go out for a walk"
+        mediaList:
+          type: array
+          description: Images in the reply (may be empty)
+          items:
+            $ref: '#/components/schemas/MediaItem'
+        publishedAt:
+          type: integer
+          format: int64
+          example: 1754980900000
+          description: Reply time
+      required:
+        - replyId
+        - authorPubkey
+        - replyToPubkey
+        - content
+        - mediaList
+        - publishedAt
+      example:
+        replyId: "eventID..."
+        authorPubkey: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+        content: "Yes, let's go out for a walk"
+        replyToPubkey: ""
+        mediaList: [ ]
+        publishedAt: 1754980900000
+
+    MediaItem:
+      description: Media resource
+      oneOf:
+        - $ref: '#/components/schemas/MediaItemImage'
+        - $ref: '#/components/schemas/MediaItemVideo'
+        - $ref: '#/components/schemas/MediaItemAudioNull'
+
+    MediaItemImage:
+      description: Media resource
+      properties:
+        type:
+          type: integer
+          description: 1=image
+        content:
+          $ref: '#/components/schemas/ImageData'
+      required: [ type, content ]
+
+    MediaItemVideo:
+      type: object
+      properties:
+        type:
+          type: integer
+          description: 2=video
+        content:
+          $ref: '#/components/schemas/VideoData'
+      required: [ type, content ]
+
+    MediaItemAudioNull:
+      type: object
+      properties:
+        type:
+          type: integer
+          description: 3=audio
+        content:
+          $ref: '#/components/schemas/AudioData'
+      required: [ type, content ]
+
+    AudioData:
+      type: object
+      description: Media resource details
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Media resource URL
+          maxLength: 1024
+        duration:
+          type: integer
+          format: int32
+          description: Duration of the resource, in milliseconds
+      required: [ url, duration ]
+
+    VideoData:
+      type: object
+      description: Media resource details
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Media resource URL
+          maxLength: 1024
+        width:
+          type: integer
+          format: int32
+          description: Width of the image or video
+        height:
+          type: integer
+          format: int32
+          description: Height of the image or video
+        duration:
+          type: integer
+          format: int32
+          description: Duration of the video, in milliseconds
+        cover:
+          type: string
+          format: uri
+          description: Video cover URL
+          maxLength: 1024
+      required: [ url, width, height, duration, cover ]
+
+    ImageData:
+      type: object
+      description: Media resource details
+      properties:
+        url:
+          type: string
+          format: uri
+          description: Media resource URL
+          maxLength: 1024
+        width:
+          type: integer
+          format: int32
+          description: Width of the image or video
+        height:
+          type: integer
+          format: int32
+          description: Height of the image or video
+      required: [ url, width, height ]
+
+    MomentUserGlobalSettings:
+      type: object
+      properties:
+        pubkey:
+          type: string
+          description: Public key of the target user
+        momentsBackgroundUrl:
+          type: string
+          format: uri
+          description: Moments profile page background image URL
+        momentsPrivacySetting:
+          type: object
+          description: Moments privacy policy of the target user
+          allOf:
+            - $ref: '#/components/schemas/MomentsPrivacySetting'
+      required: [ pubkey, momentsBackgroundUrl, momentsPrivacySetting ]
+
+    CommonSuccess:
+      type: object
+      description: Successful response
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+          description: Business status code, 0 means success
+        msg:
+          type: string
+          example: ok
+          description: Business message
+        data:
+          type: object
+          nullable: true
+          default: null
+          description: null when there is no data
+      required: [ code, msg, data ]
+
+    PostEventSubmit:
+      type: object
+      additionalProperties: false
+      required: [ event ]
+      properties:
+        event:
+          $ref: '#/components/schemas/NostrEvent'
+        remindPubkeys:
+          type: array
+          description: List of public keys to remind (optional)
+          maxItems: 64
+          uniqueItems: true
+          items:
+            type: string
+            pattern: '^[a-f0-9]{64}$'
+          example:
+            - 0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe
+            - 5dfcc16d6a7d7112eeef0a04175c16ad4f0c832ae23d994f3e54250671a4f1e8
+        visibility:
+          description: Optional; only an empty value or scope "public" (per-post visibility is not supported)
+          oneOf:
+            - type: array
+              maxItems: 0
+              description: Empty array (what the apps send)
+            - $ref: '#/components/schemas/Visibility'
+
+    Visibility:
+      type: object
+      additionalProperties: false
+      description: |
+        Per-post visibility is not supported. Only an empty value (missing, null, [] or {}) or scope "public" without
+        pubkey lists is accepted; anything else is refused with code 8780. Every post is stored as public.
+      properties:
+        scope:
+          type: string
+          enum: [ public ]
+          default: public
+          description: Only "public" (or empty) is accepted
+        includePubkeys:
+          type: array
+          description: Must be empty
+          maxItems: 0
+          items:
+            type: string
+        excludePubkeys:
+          type: array
+          description: Must be empty
+          maxItems: 0
+          items:
+            type: string
+      example:
+        scope: public
+
+    ReportRelationsRequest:
+      type: object
+      description: Set of friend relations reported in batch
+      properties:
+        method:
+          type: string
+          description: |
+            - "Precondition": the timestamp carried by each pubkey is compared first, and the operation is executed only if it is newer than the timestamp stored on the server
+            - "upsert": add or update the given pubkey entries
+            - "delete": delete the given pubkey entries
+          enum: [ upsert, delete, ]
+        friendRelations:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          description: List of friend relations to report
+          items:
+            $ref: '#/components/schemas/RelationItem'
+        blockRelations:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          description: List of contact blocklist relations to report
+          items:
+            $ref: '#/components/schemas/RelationItem'
+      required: [ method, friendRelations, blackRelations ]
+
+    RelationItem:
+      type: object
+      description: User relation report structure
+      properties:
+        pubkey:
+          type: string
+          description: Public key of the target user
+        updatedAt:
+          type: integer
+          format: int64
+          description: Last update timestamp of the friend relation (in milliseconds)
+          example: 1754975431000
+      required: [ pubkey, updatedAt ]
+
+    RelationReport:
+      type: object
+      description: Relation status report of a single friend
+      properties:
+        pubkey:
+          type: string
+          description: Friend public key
+        remarkName:
+          type: string
+          description: Remark name
+      required: [ pubkey, remarkName ]
+
+    ReportFriendRelationsSuccess:
+      type: object
+      description: Successful response of reporting friend relations
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        msg:
+          type: string
+          example: ok
+        data:
+          type: object
+          description: May be an empty object; the current version has no extra fields
+          additionalProperties: false
+          example: { }
+      required: [ code, msg, data ]
+
+    SquareHomePageRequest:
+      type: object
+      description: Request body for setting the Moments profile page
+      properties:
+        momentsBackgroundUrl:
+          type: string
+          format: uri
+          description: Background image URL
+          example: "https://cdn.example.com/moments/home/bg_001.jpg"
+        signature:
+          type: string
+          maxLength: 255
+          description: Personal signature
+          example: "Recording the little moments of life"
+        showLocation:
+          type: boolean
+          description: Whether to show the geographic location
+          example: true
+      required:
+        - momentsBackgroundUrl
+
+    PostDetailData:
+      type: object
+      properties:
+        postId:
+          type: string
+          description: Unique post ID
+          example: '6273241511025d2b75d946575b3a17bb43769f245c498f474cf57a01ef85e36c'
+        authorPubkey:
+          type: string
+          description: Public key of the post author
+          example: '9036ecf7bcd6f683c477f49662110719f168939f8476eb092785f92be2e2979b'
+        content:
+          type: string
+          description: Text content
+          example: 'The weather is great today 🌞'
+        articleInfo:
+          allOf:
+            - $ref: '#/components/schemas/ArticleInfo'
+          description: Article information
+        remindPubkeys:
+          type: array
+          description: List of public keys to remind
+          maxItems: 64
+          uniqueItems: true
+          items:
+            type: string
+            pattern: '^[a-f0-9]{64}$'
+          example:
+            - 0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe
+            - 5dfcc16d6a7d7112eeef0a04175c16ad4f0c832ae23d994f3e54250671a4f1e8
+        mediaList:
+          type: array
+          description: Post images (empty array if none)
+          items:
+            $ref: '#/components/schemas/MediaItem'
+        likeList:
+          type: array
+          description: List of users who liked (in ascending publishedAt order, at most 100 returned depending on the configuration)
+          items:
+            $ref: '#/components/schemas/LikesPost'
+        likesCount:
+          type: integer
+          format: int32
+          description: Total number of likes (the real total across all shard tables)
+        replyList:
+          allOf:
+            - $ref: '#/components/schemas/ReplyPosts'
+          description: List of reply posts (in ascending publishedAt order, at most 100 returned depending on the configuration)
+        repliesCount:
+          type: integer
+          format: int32
+          description: Total number of replies (the real total across all shard tables)
+        publishedAt:
+          type: integer
+          format: int64
+          example: 1755052649123
+          description: Post creation timestamp, 13 digits, in milliseconds
+      required: [ postId, authorPubkey, content, articleInfo, mediaList, likeList, likesCount, replyList, repliesCount, publishedAt ]
+
+    PostCreateData:
+      type: object
+      properties:
+        postId:
+          type: string
+          description: Unique post ID
+          example: '6273241511025d2b75d946575b3a17bb43769f245c498f474cf57a01ef85e36c'
+        authorPubkey:
+          type: string
+          description: Public key of the post author
+          example: '9036ecf7bcd6f683c477f49662110719f168939f8476eb092785f92be2e2979b'
+        content:
+          type: string
+          description: Text content
+          example: 'The weather is great today 🌞'
+        mediaList:
+          type: array
+          description: Post images (empty array if none)
+          items:
+            $ref: '#/components/schemas/MediaItem'
+          example:
+            - type: 1
+              content:
+                url: "https://example.com/image1.jpg"
+                width: 1920
+                height: 1080
+            - type: 2
+              content:
+                url: "https://example.com/video1.mp4"
+                width: 1920
+                height: 1080
+                duration: 30000
+                cover: "https://example.com/cover1.jpg"
+        articleInfo:
+          type: object
+          description: Article information
+          $ref: '#/components/schemas/ArticleInfo'
+        publishedAt:
+          type: integer
+          format: int64
+          example: 1755052649123
+          description: Post creation timestamp, 13 digits, in milliseconds
+      required: [ postId, authorPubkey, content, articleInfo, mediaList, publishedAt ]
+
+    InteractionCreateData:
+      type: object
+      properties:
+        postId:
+          type: string
+          description: Root post ID of the interaction target
+          example: '6273241511025d2b75d946575b3a17bb43769f245c498f474cf57a01ef85e36c'
+        likeId:
+          type: string
+          description: Like ID
+          example: 'eae432d1479f0a3a254f23be9937f6f61674dc77c01daa840648269f1ef06f57'
+        replyId:
+          type: string
+          description: Reply ID
+          example: 'eae432d1479f0a3a254f23be9937f6f61674dc77c01daa840648269f1ef06f57'
+        replyToPubkey:
+          type: string
+          description: Public key of the user replied to (returned when replying to a comment)
+          example: '3e101e73fb3fb85cb13c3afe80827438d938d79b358b317d8bc138835deb6f63'
+        authorPubkey:
+          type: string
+          description: Public key of the interacting user
+          example: '9036ecf7bcd6f683c477f49662110719f168939f8476eb092785f92be2e2979b'
+        content:
+          type: string
+          description: Interaction content (empty for a like, the comment content for a comment)
+          example: 'Great share! 👍'
+        mediaList:
+          type: array
+          description: Media list (media content in the comment)
+          items:
+            $ref: '#/components/schemas/MediaItem'
+          example: []
+        publishedAt:
+          type: integer
+          format: int64
+          example: 1755052649123
+          description: Interaction timestamp, 13 digits, in milliseconds
+      required: [ postId, authorPubkey, content, mediaList, publishedAt ]
+
+    EmptyData:
+      type: object
+      description: Empty response data (used for delete and similar operations)
+      properties: {}
+
+    ErrorResponse:
+      type: object
+      description: Error result. The service sends it with HTTP status 200; the error is in `code` and `msg`.
+      properties:
+        code:
+          type: integer
+          description: Business error code (internal/model/xerror)
+        msg:
+          type: string
+          description: Error message
+        data:
+          type: object
+          description: Always an empty object
+
+    NostrEvent:
+      type: object
+      required: [ kind, id, pubkey, created_at, sig, tags ]
+      properties:
+        kind:
+          type: integer
+          description: | 
+            Nostr event kind (3001=post, 3002=comment, 3003=like)
+            - Post: kind = 3001, content is the post content in JSON format, content is at most 16000 bytes
+            - Like: kind = 3003, content may be empty
+            - Comment: kind = 3002, content is the comment content in JSON format, content is at most 3000 bytes
+          enum: [ 3001, 3002, 3003 ]
+        id:
+          type: string
+          description: Event ID (64-character hex hash)
+          pattern: '^[a-f0-9]{64}$'
+        pubkey:
+          type: string
+          description: Public key of the event publisher (64-character hex)
+          pattern: '^[a-f0-9]{64}$'
+        created_at:
+          type: integer
+          format: int64
+          description: UNIX timestamp in seconds
+        content:
+          type: string
+          maxLength: 4000
+          description: Event content JSON string. For a post it is the JSON of the PostContent structure; for a comment it is the comment text; for a like / delete it may be empty. At most 4000 characters, 16000 bytes.
+        sig:
+          type: string
+          description: Event signature (128-character hex)
+          pattern: '^[a-f0-9]{128}$'
+        tags:
+          type: array
+          description: |
+            Nostr tag array
+            - Direct interaction: ["e", "<postId>", "root"]
+            - Reply to a comment: ["e", "<postId>", "root"] + ["e", "<replyId>", "reply"] + ["p", "<parentAuthorPubkey>", "reply"]
+          items:
+            type: array
+            items:
+              type: string
+          example:
+            - [ "e", "root-event-id", "root" ]
+            - [ "e", "parent-event-id", "reply" ]
+            - [ "p", "reply-author-pubkey", "reply" ]
+      example:
+        kind: 3001
+        id: "6273241511025d2b75d946575b3a17bb43769f245c498f474cf57a01ef85e36c"
+        pubkey: "7598bf11f337ea46982419468508e4d7387f300016bdcc68f037ff9f1eccbe3f"
+        created_at: 1752818381
+        content: '{"content":"The weather is great today 🌞","mediaList":[{"type":1,"content":"https://example.com/image.jpg"}]}'
+        sig: "8e46e1e1a2339053bec355a077f18138f1cab8aaa46a625deb7eb8309adb4069f17c5adb56c02ce90c71f54ba090c8a2301bc142cbd63aeb80bc39007b911a23"
+        tags:
+          - [ "e", "root-event-id", "root" ]
+          - [ "p", "author-pubkey" ]
+
+    InteractionEventSubmit:
+      type: object
+      description: Interaction request body, containing the complete event information and the target post ID
+      required: [ event ]
+      properties:
+        event:
+          $ref: '#/components/schemas/NostrEvent'
+          description: The complete Nostr event object
+      example:
+        event:
+          kind: 3002
+          id: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+          pubkey: "0aa7f469919a6a4efbc778a7b400ae581e47b215c2b46cbc6f4fec68ff7856fe"
+          created_at: 1755740883
+          content: '{"content":"aaaaaa","mediaList":[{"content":{"url":"content://media/external/images/media/1000002848","width":3072,"height":4096,"duration":0,"cover":"content://media/external/images/media/1000002848"},"type":1}]}'
+          sig: "dba0fff1d9c1ff01dd8299ac9f866077ecd902b4e3281efb9bba4161c1c745b0a18c91745b9b86cf96473f6247e31ab5dc2869b63c237c4e1dac3523e987f2ea"
+          tags:
+            - ["e", "742d06fdd4028f8294d4e0b22a1f7588bf67d8541888f5e5be27157f2e029b2f", "root"]
+
+    CreateInteractionsResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        affected:
+          type: integer
+          description: Number of events written / updated successfully
+        message:
+          type: string
+      required: [ success, affected ]
+
+    PostContentStructure:
+      type: object
+      description: Post content structure (used for the JSON parsing of the NostrEvent.content field)
+      properties:
+        content:
+          type: string
+          description: Text content
+          maxLength: 5000
+        mediaList:
+          type: array
+          description: Media list
+          maxItems: 9
+          items:
+            type: object
+            properties:
+              type:
+                type: integer
+                enum: [ 1, 2, 3 ]
+                description: Media type (1=image, 2=video, 3=audio)
+              content:
+                type: string
+                format: uri
+                description: Media URL
+            required: [ type, content ]
+      required: [ content, mediaList ]
+      example:
+        content: "The weather is great today 🌞"
+        mediaList:
+          - type: 1
+            content: "https://example.com/image.jpg"
+
+    UpdatePrivacySettingsRequest:
+      type: object
+      description: |
+        Object of the fields to update in the Moments settings. Only the keys that appear in the request are updated; keys that do not appear stay unchanged.
+      properties:
+        momentsBackgroundUrl:
+          type: string
+          format: uri
+          maxLength: 1024
+          description: Background image URL
+        defaultFriendsViewScopeDays:
+          type: integer
+          enum: [ 0, 3, 30, 180 ]
+          description: Friend visibility range (days)
+        strangersCanViewLastTen:
+          type: boolean
+          description: Strangers may view the latest 10 posts
+      additionalProperties: false
+
+    PrivacySettingSuccess:
+      type: object
+      description: Successful response (the current snapshot is given as a KV list)
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        msg:
+          type: string
+          example: ok
+        data:
+          $ref: '#/components/schemas/PrivacySetting'
+      required: [ code, msg, data ]
+
+    PrivacySetting:
+      type: object
+      description: Privacy settings of the user, with the keys shown directly as fields
+      properties:
+        momentsBackgroundUrl:
+          type: string
+          format: uri
+          description: Moments background image URL
+          example: "https://cdn.example.com/moments/bg_001.jpg"
+        defaultFriendsViewScopeDays:
+          type: integer
+          description: Default number of days visible to friends
+          example: 30
+        strangersCanViewLastTen:
+          type: boolean
+          description: Whether strangers may view the latest 10 posts
+          example: true
+
+    PostCreateResponse:
+      type: object
+      required: [ code, msg, data ]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        msg:
+          type: string
+          example: success
+        data:
+          $ref: '#/components/schemas/PostCreateData'
+
+    PostDetailResponse:
+      type: object
+      required: [ code, msg, data ]
+      properties:
+        code:
+          type: integer
+          format: int32
+          example: 0
+        msg:
+          type: string
+          example: success
+        data:
+          $ref: '#/components/schemas/PostDetailData'
+
+    ArticleInfo:
+      type: object
+      properties:
+        title:
+          type: string
+          description: Article title
+          example: 'Article title'
+        imageUrl:
+          type: string
+          description: Article cover image
+          example: 'https://example.com/cover.jpg'
+        name:
+          type: string
+          description: Official Account name
+          example: 'Official Account name'
+        articleId:
+          type: string
+          description: Article ID
+          example: 'articleId0001'
+        accountId:
+          type: string
+          description: Official Account ID
+          example: 'accountId0001'

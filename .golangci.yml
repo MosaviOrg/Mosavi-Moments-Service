@@ -1,0 +1,70 @@
+version: "2"
+linters:
+  default: all
+  disable:
+    - cyclop # use gocyclo instead
+    - depguard # no package allow-list is managed
+    - err113 # use errcheck instead
+    - exhaustruct # allow omitting struct fields
+    - forbidigo
+    - gochecknoglobals # allow global variables
+    - gocognit # use gocyclo instead
+    - godot # allow comments that do not end with a period
+    - gosmopolitan # disabled because the application contains CJK strings
+    - lll # allow long lines
+    - mnd # allow magic numbers
+    - nlreturn # allow return without a preceding blank line
+    - paralleltest
+    - testpackage
+    - varnamelen # short variable names are preferred
+    - wrapcheck # allow unwrapped errors
+    - wsl # adding / removing blank lines
+  settings:
+    errcheck:
+      exclude-functions:
+        - (*os.File).Close
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - (*bufio.Writer).Write
+        - (*bufio.Writer).WriteString
+        - (net/http.ResponseWriter).Write
+    gocyclo:
+      min-complexity: 15
+    tagliatelle:
+      case:
+        rules:
+          json: snake
+    revive:
+      rules:
+        - name: package-comments
+          disabled: true
+  exclusions:
+    generated: lax
+    rules:
+      - linters:
+          - dupl
+          - dupword
+          - funlen
+          - goconst
+          - gocyclo
+          - gosec
+          - gosmopolitan
+          - gocritic
+          - nestif
+        path: _test\\.go
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+formatters:
+  enable:
+    - gci
+    - gofmt
+    - gofumpt
+    - goimports
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
